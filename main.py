@@ -13,7 +13,7 @@ import base64
 import sqlite3
 import threading
 from datetime import datetime, timezone, timedelta
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives import serialization
@@ -152,44 +152,61 @@ def save_key(conn, private_key, exp_timestamp):
     return cursor.lastrowid
 
 
-def get_valid_key(conn):
-    """Get a valid (non-expired) key from the database."""
-    now = int(time.time())
-    cursor = conn.cursor()
-    cursor.execute("SELECT kid, key FROM keys WHERE exp > ? LIMIT 1", (now,))
-    row = cursor.fetchone()
-    if row:
-        kid, encrypted_pem = row
+_key_cache = {}
+
+
+def _load_key(encrypted_pem):
+    """Decrypt and load a stored private key; return None if it can't be decrypted
+    (e.g. it was encrypted under a different NOT_MY_KEY).
+
+    Loading an RSA key is slow (~0.25s), so results are cached per (secret, blob).
+    """
+    cache_key = (get_aes_key(), bytes(encrypted_pem))
+    if cache_key in _key_cache:
+        return _key_cache[cache_key]
+    try:
         pem = decrypt_private_key(encrypted_pem)
         private_key = serialization.load_pem_private_key(pem, password=None, backend=default_backend())
-        return kid, private_key
+    except Exception:
+        private_key = None
+    _key_cache[cache_key] = private_key
+    return private_key
+
+
+def _first_loadable(rows):
+    for kid, encrypted_pem in rows:
+        private_key = _load_key(encrypted_pem)
+        if private_key is not None:
+            return kid, private_key
     return None, None
+
+
+def get_valid_key(conn):
+    """Get the newest valid (non-expired) key from the database."""
+    now = int(time.time())
+    cursor = conn.cursor()
+    cursor.execute("SELECT kid, key FROM keys WHERE exp > ? ORDER BY kid DESC", (now,))
+    return _first_loadable(cursor.fetchall())
 
 
 def get_expired_key(conn):
-    """Get an expired key from the database."""
+    """Get the newest expired key from the database."""
     now = int(time.time())
     cursor = conn.cursor()
-    cursor.execute("SELECT kid, key FROM keys WHERE exp <= ? LIMIT 1", (now,))
-    row = cursor.fetchone()
-    if row:
-        kid, encrypted_pem = row
-        pem = decrypt_private_key(encrypted_pem)
-        private_key = serialization.load_pem_private_key(pem, password=None, backend=default_backend())
-        return kid, private_key
-    return None, None
+    cursor.execute("SELECT kid, key FROM keys WHERE exp <= ? ORDER BY kid DESC", (now,))
+    return _first_loadable(cursor.fetchall())
 
 
 def get_all_valid_keys(conn):
-    """Get all valid (non-expired) keys from the database."""
+    """Get all valid (non-expired) keys that can be decrypted."""
     now = int(time.time())
     cursor = conn.cursor()
     cursor.execute("SELECT kid, key FROM keys WHERE exp > ?", (now,))
     keys = []
     for kid, encrypted_pem in cursor.fetchall():
-        pem = decrypt_private_key(encrypted_pem)
-        private_key = serialization.load_pem_private_key(pem, password=None, backend=default_backend())
-        keys.append((kid, private_key))
+        private_key = _load_key(encrypted_pem)
+        if private_key is not None:
+            keys.append((kid, private_key))
     return keys
 
 
@@ -232,6 +249,9 @@ class MyServer(BaseHTTPRequestHandler):
 
     db_conn = None
     rate_limiter = RateLimiter()
+    # Requests run on separate threads but share one SQLite connection,
+    # so request handling is serialized with this lock.
+    db_lock = threading.RLock()
 
     def log_message(self, format, *args):
         """Suppress default logging."""
@@ -259,6 +279,10 @@ class MyServer(BaseHTTPRequestHandler):
 
     def do_GET(self):
         """Handle GET requests."""
+        with self.__class__.db_lock:
+            self._dispatch_get()
+
+    def _dispatch_get(self):
         if self.path == "/.well-known/jwks.json":
             self._handle_jwks()
         else:
@@ -267,6 +291,10 @@ class MyServer(BaseHTTPRequestHandler):
 
     def do_POST(self):
         """Handle POST requests."""
+        with self.__class__.db_lock:
+            self._dispatch_post()
+
+    def _dispatch_post(self):
         if self.path == "/auth" or self.path.startswith("/auth?"):
             self._handle_auth()
         elif self.path == "/register":
@@ -310,7 +338,14 @@ class MyServer(BaseHTTPRequestHandler):
         self._send_json({"keys": jwks_keys})
 
     def _handle_auth(self):
-        """Handle the auth endpoint - issue JWTs."""
+        """Handle the auth endpoint; respond 500 rather than drop the connection on error."""
+        try:
+            self._issue_token()
+        except Exception as e:
+            self._send_json({"error": f"Internal Server Error: {e}"}, 500)
+
+    def _issue_token(self):
+        """Issue a JWT and log the request."""
         conn = self.__class__.db_conn
 
         # Rate limiting
@@ -360,16 +395,9 @@ class MyServer(BaseHTTPRequestHandler):
             "kid": str(kid),
         }
 
-        # Serialize private key to PEM for PyJWT
-        pem = private_key.private_bytes(
-            encoding=serialization.Encoding.PEM,
-            format=serialization.PrivateFormat.TraditionalOpenSSL,
-            encryption_algorithm=serialization.NoEncryption(),
-        )
-
         token = jwt.encode(
             token_payload,
-            pem,
+            private_key,
             algorithm="RS256",
             headers=headers,
         )
@@ -437,8 +465,20 @@ class MyServer(BaseHTTPRequestHandler):
 # ---------------------------------------------------------------------------
 # Server startup
 # ---------------------------------------------------------------------------
+class JWKSHTTPServer(ThreadingHTTPServer):
+    """Threaded server with a deep accept queue so request bursts aren't refused."""
+
+    request_queue_size = 128
+    daemon_threads = True
+    allow_reuse_address = True
+
+
 def run_server(port=PORT, db_path=None):
     """Start the JWKS server."""
+    # Bind and listen first: connections that arrive while keys are being
+    # generated wait in the accept queue instead of being refused.
+    server = JWKSHTTPServer((HOST, port), MyServer)
+
     conn = init_db(db_path)
     MyServer.db_conn = conn
 
@@ -449,7 +489,6 @@ def run_server(port=PORT, db_path=None):
     save_key(conn, valid_key, now + 3600)      # Expires in 1 hour
     save_key(conn, expired_key, now - 3600)    # Already expired
 
-    server = HTTPServer((HOST, port), MyServer)
     print(f"Server started on http://{HOST}:{port}")
     try:
         server.serve_forever()
